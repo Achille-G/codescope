@@ -403,6 +403,48 @@ impl Storage {
         Ok(chunk_ids)
     }
 
+    /// Get the distinct chunk symbols currently stored for a file.
+    ///
+    /// Used to know which symbol names are affected before re-indexing or
+    /// deleting a file (incremental call-site resolution).
+    pub fn get_symbols_for_file(&self, file_id: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT symbol FROM chunks WHERE file_id = ?1 AND symbol IS NOT NULL",
+        )?;
+        let symbols: Vec<String> = stmt
+            .query_map(params![file_id], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(symbols)
+    }
+
+    /// Find the files containing call sites that reference any of the given
+    /// callee names. Used to limit call-site re-resolution to files actually
+    /// affected by an incremental index run.
+    pub fn find_caller_file_ids_by_callee_names(&self, names: &[String]) -> Result<Vec<i64>> {
+        use std::collections::HashSet;
+
+        let mut out: HashSet<i64> = HashSet::new();
+        for batch in names.chunks(500) {
+            let placeholders = vec!["?"; batch.len()].join(",");
+            let sql = format!(
+                r#"
+                SELECT DISTINCT c.file_id
+                FROM call_sites cs
+                JOIN chunks c ON cs.caller_chunk_id = c.chunk_id
+                WHERE cs.callee_name IN ({placeholders})
+                "#
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params_iter = rusqlite::params_from_iter(batch.iter());
+            let ids = stmt.query_map(params_iter, |row| row.get::<_, i64>(0))?;
+            for id in ids {
+                out.insert(id?);
+            }
+        }
+
+        Ok(out.into_iter().collect())
+    }
+
     /// Delete imports for a file.
     pub fn delete_imports_for_file(&self, file_id: i64) -> Result<()> {
         self.conn
@@ -2501,6 +2543,60 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(storage.get_file_id("b.rs").unwrap().is_none());
+    }
+
+    #[test]
+    fn test_symbols_and_caller_files_lookup() {
+        let storage = Storage::open_memory().unwrap();
+
+        // lib.rs defines `helper`; main.rs calls it.
+        let lib_id = storage
+            .upsert_file("src/lib.rs", Some("rust"), b"h1", 10)
+            .unwrap();
+        storage
+            .insert_chunk(
+                lib_id,
+                Some("helper"),
+                "function",
+                1,
+                3,
+                b"c1",
+                "fn helper() {}",
+            )
+            .unwrap();
+
+        let main_id = storage
+            .upsert_file("src/main.rs", Some("rust"), b"h2", 10)
+            .unwrap();
+        let caller_chunk = storage
+            .insert_chunk(
+                main_id,
+                Some("main"),
+                "function",
+                1,
+                3,
+                b"c2",
+                "fn main() { helper(); }",
+            )
+            .unwrap();
+        storage
+            .insert_call_site(caller_chunk, "helper", 2, None, false, None)
+            .unwrap();
+
+        let symbols = storage.get_symbols_for_file(lib_id).unwrap();
+        assert_eq!(symbols, vec!["helper".to_string()]);
+
+        // main.rs references `helper`, so it must be flagged for re-resolution.
+        let files = storage
+            .find_caller_file_ids_by_callee_names(&["helper".to_string()])
+            .unwrap();
+        assert_eq!(files, vec![main_id]);
+
+        // An untouched symbol name flags nothing.
+        let files = storage
+            .find_caller_file_ids_by_callee_names(&["unrelated".to_string()])
+            .unwrap();
+        assert!(files.is_empty());
     }
 
     #[test]
