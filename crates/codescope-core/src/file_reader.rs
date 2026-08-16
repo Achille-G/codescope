@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use tracing::{debug, trace};
+use xxhash_rust::xxh3::xxh3_64;
 
 const DEFAULT_MAX_FILE_SIZE: u64 = 1024 * 1024;
 
@@ -84,6 +85,9 @@ pub struct FileContent {
     pub size: u64,
     pub content: String,
     pub was_lossy: bool,
+    /// XXH3 hash of the raw file bytes, computed at read time so downstream
+    /// stages never have to re-read the file from disk.
+    pub content_hash: u64,
 }
 
 /// Parsed chunks for a file
@@ -93,6 +97,8 @@ pub struct ParsedFile {
     pub language: Language,
     pub size: u64,
     pub was_lossy: bool,
+    /// XXH3 hash of the raw file bytes (see [`FileContent::content_hash`]).
+    pub content_hash: u64,
     pub chunks: Vec<Chunk>,
     pub imports: Vec<Import>,
 }
@@ -282,6 +288,8 @@ fn read_entry(entry: &FileEntry, config: &FileReadConfig) -> FileReadOutcome {
         });
     }
 
+    let content_hash = xxh3_64(&bytes);
+
     match String::from_utf8(bytes) {
         Ok(content) => FileReadOutcome::Read(FileContent {
             path: entry.path.clone(),
@@ -289,6 +297,7 @@ fn read_entry(entry: &FileEntry, config: &FileReadConfig) -> FileReadOutcome {
             size: entry.size,
             content,
             was_lossy: false,
+            content_hash,
         }),
         Err(err) => {
             if !config.lossy_utf8 {
@@ -306,6 +315,7 @@ fn read_entry(entry: &FileEntry, config: &FileReadConfig) -> FileReadOutcome {
                 size: entry.size,
                 content,
                 was_lossy: true,
+                content_hash,
             })
         }
     }
@@ -328,6 +338,7 @@ fn parse_entry(parser: &Parser, content: FileContent) -> FileParseOutcome {
             language,
             size: content.size,
             was_lossy: content.was_lossy,
+            content_hash: content.content_hash,
             chunks,
             imports,
         }),
@@ -363,6 +374,29 @@ mod tests {
         match &outcomes[0] {
             FileReadOutcome::Read(content) => assert!(content.was_lossy),
             _ => panic!("expected lossy read"),
+        }
+    }
+
+    #[test]
+    fn test_reader_computes_content_hash() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("main.rs");
+        fs::write(&path, "fn main() {}").unwrap();
+
+        let entry = FileEntry::new(path, 12);
+        let config = FileReadConfig {
+            num_threads: 1,
+            buffer_size: 2,
+            ..Default::default()
+        };
+        let reader = FileReader::new(config);
+        let outcomes: Vec<_> = reader.read_files(vec![entry]).iter().collect();
+
+        match &outcomes[0] {
+            FileReadOutcome::Read(content) => {
+                assert_eq!(content.content_hash, xxh3_64(b"fn main() {}"));
+            }
+            _ => panic!("expected read"),
         }
     }
 

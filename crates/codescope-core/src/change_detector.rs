@@ -149,8 +149,15 @@ impl ChangeDetector {
 
     /// Update the stored state for a file
     pub fn update_file_state(&self, path: &Path) -> Result<()> {
-        let rel_path = self.relative_path(path);
         let hash = self.compute_hash(path)?;
+        self.update_file_state_with_hash(path, hash)
+    }
+
+    /// Update the stored state for a file using an already-computed content
+    /// hash, so the file content does not have to be read a second time.
+    /// Only cheap metadata syscalls (mtime, size) are performed here.
+    pub fn update_file_state_with_hash(&self, path: &Path, content_hash: u64) -> Result<()> {
+        let rel_path = self.relative_path(path);
         let mtime = get_mtime(path).unwrap_or(0);
         let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
 
@@ -163,7 +170,7 @@ impl ChangeDetector {
                 mtime = excluded.mtime,
                 size = excluded.size
             "#,
-            params![rel_path, hash as i64, mtime, size as i64],
+            params![rel_path, content_hash as i64, mtime, size as i64],
         )?;
 
         Ok(())
@@ -340,6 +347,36 @@ mod tests {
         let changes = detector.detect_changes(&files).unwrap();
 
         assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn test_update_file_state_with_hash() {
+        let (dir, detector) = create_test_env();
+
+        let file_path = dir.path().join("test.rs");
+        fs::write(&file_path, "fn main() {}").unwrap();
+
+        // Record state with the externally computed hash (as the index
+        // pipeline does) and verify change detection sees no changes.
+        let hash = xxh3_64(b"fn main() {}");
+        detector
+            .update_file_state_with_hash(&file_path, hash)
+            .unwrap();
+
+        let files = vec![FileEntry::new(file_path.clone(), 12)];
+        let changes = detector.detect_changes(&files).unwrap();
+        assert!(changes.is_empty());
+
+        // A wrong hash must be detected as a modification once mtime/size
+        // stop matching.
+        sleep(Duration::from_millis(10));
+        fs::write(&file_path, "fn main() { let x = 1; }").unwrap();
+        let files = vec![FileEntry::new(
+            file_path.clone(),
+            fs::metadata(&file_path).unwrap().len(),
+        )];
+        let changes = detector.detect_changes(&files).unwrap();
+        assert_eq!(changes.modified.len(), 1);
     }
 
     #[test]

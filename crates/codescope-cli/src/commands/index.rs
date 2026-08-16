@@ -139,7 +139,7 @@ pub fn run(all: bool, jobs: Option<usize>) -> Result<()> {
     let storage = Storage::open(&project.meta_db_path())?;
 
     let mut bm25 = BM25Index::open(&project.tantivy_dir())?;
-    bm25.begin_write(200_000_000)?;
+    bm25.begin_write(project.config().profile.tantivy_heap_size())?;
 
     let embed_pipeline = match codescope_core::build_embedding_pipeline(&project) {
         Ok(pipeline) => {
@@ -174,12 +174,21 @@ pub fn run(all: bool, jobs: Option<usize>) -> Result<()> {
     // committed at the end of the run; otherwise a crash would leave files
     // marked as indexed while their index entries were lost.
     let mut pending_removals: Vec<std::path::PathBuf> = Vec::new();
-    let mut pending_updates: Vec<std::path::PathBuf> = Vec::new();
+    let mut pending_updates: Vec<(std::path::PathBuf, u64)> = Vec::new();
+
+    // Track which files and symbol names this run touches, so call-site
+    // resolution can be limited to the affected files instead of the whole
+    // repository.
+    let mut indexed_file_ids: Vec<i64> = Vec::new();
+    let mut touched_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     // Apply deletions first.
     let mut deleted_chunks = 0usize;
     for deleted_path in &changes.deleted {
         let rel = relative_path(project.root(), deleted_path);
+        if let Some(file_id) = storage.get_file_id(&rel)? {
+            touched_symbols.extend(storage.get_symbols_for_file(file_id)?);
+        }
         let chunk_ids = storage.delete_file_returning_chunk_ids(&rel)?;
         if !chunk_ids.is_empty() {
             bm25.delete_by_chunk_ids(&chunk_ids)?;
@@ -220,72 +229,116 @@ pub fn run(all: bool, jobs: Option<usize>) -> Result<()> {
         .config()
         .embedding
         .batch_size
-        .unwrap_or_else(|| project.config().profile.embed_batch_size());
+        .unwrap_or_else(|| project.config().profile.embed_batch_size())
+        .max(1);
+
+    // Embedding worker: ONNX inference runs on its own thread so the main
+    // loop (SQLite + Tantivy writes) never stalls on it, and batches are
+    // accumulated ACROSS files so they stay full even on repos made of
+    // small files (fixed padding makes half-empty batches nearly as
+    // expensive as full ones).
+    type EmbedBatch = Vec<(i64, String)>;
+    type EmbedResult = std::result::Result<Vec<(i64, Vec<f32>)>, String>;
+    let embed_enabled = embed_pipeline.is_some();
+    let mut pending_embed: EmbedBatch = Vec::new();
+    let (embed_tx, embed_result_rx, embed_worker) = match embed_pipeline {
+        Some(pipeline) => {
+            let (batch_tx, batch_rx) = std::sync::mpsc::sync_channel::<EmbedBatch>(2);
+            let (result_tx, result_rx) = std::sync::mpsc::sync_channel::<EmbedResult>(4);
+            let worker = std::thread::spawn(move || {
+                for batch in batch_rx {
+                    let texts: Vec<&str> = batch.iter().map(|(_, text)| text.as_str()).collect();
+                    match pipeline.embed_texts(&texts) {
+                        Ok(vectors) => {
+                            let out: Vec<(i64, Vec<f32>)> =
+                                batch.iter().map(|(id, _)| *id).zip(vectors).collect();
+                            if result_tx.send(Ok(out)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = result_tx.send(Err(err.to_string()));
+                            break;
+                        }
+                    }
+                }
+            });
+            (Some(batch_tx), Some(result_rx), Some(worker))
+        }
+        None => (None, None, None),
+    };
 
     for outcome in parser.parse_stream(reader.read_files(entries)).iter() {
         match outcome {
             FileParseOutcome::Parsed(parsed) => {
                 indexed_files += 1;
                 let rel = relative_path(project.root(), &parsed.path);
-                let file_bytes = std::fs::read(&parsed.path).unwrap_or_default();
-                let file_hash = xxh3_64(&file_bytes).to_le_bytes();
+                // Hash computed by FileReader at read time; the file is never
+                // read a second time here.
+                let file_hash = parsed.content_hash.to_le_bytes();
                 let size_bytes = i64::try_from(parsed.size).unwrap_or(i64::MAX);
 
                 // All SQLite writes for one file happen in a single transaction:
                 // one commit per file instead of one per statement, and no
                 // half-written file metadata on failure.
-                let (old_chunk_ids, new_chunk_ids) = storage.transaction(|_| {
-                    let file_id = storage.upsert_file(
-                        &rel,
-                        Some(parsed.language.as_str()),
-                        &file_hash,
-                        size_bytes,
-                    )?;
-
-                    // Replace imports for this file.
-                    storage.delete_imports_for_file(file_id)?;
-                    for import in &parsed.imports {
-                        storage.insert_import(
-                            file_id,
-                            &import.source,
-                            import.symbol.as_deref(),
-                            import.alias.as_deref(),
-                            import.is_default,
-                        )?;
-                    }
-
-                    // Remove old chunks for this file (if any).
-                    let old_chunk_ids = storage.delete_chunks_for_file(file_id)?;
-
-                    let mut new_chunk_ids = Vec::with_capacity(parsed.chunks.len());
-                    for chunk in &parsed.chunks {
-                        let content_hash = xxh3_64(chunk.content.as_bytes()).to_le_bytes();
-                        let chunk_id = storage.insert_chunk(
-                            file_id,
-                            chunk.symbol.as_deref(),
-                            chunk.kind.as_str(),
-                            chunk.start_line,
-                            chunk.end_line,
-                            &content_hash,
-                            &chunk.content,
+                let (file_id, old_symbols, old_chunk_ids, new_chunk_ids) =
+                    storage.transaction(|_| {
+                        let file_id = storage.upsert_file(
+                            &rel,
+                            Some(parsed.language.as_str()),
+                            &file_hash,
+                            size_bytes,
                         )?;
 
-                        for call in &chunk.call_sites {
-                            storage.insert_call_site(
-                                chunk_id,
-                                &call.callee_name,
-                                call.line,
-                                call.column,
-                                call.is_method,
-                                call.receiver.as_deref(),
+                        // Replace imports for this file.
+                        storage.delete_imports_for_file(file_id)?;
+                        for import in &parsed.imports {
+                            storage.insert_import(
+                                file_id,
+                                &import.source,
+                                import.symbol.as_deref(),
+                                import.alias.as_deref(),
+                                import.is_default,
                             )?;
                         }
 
-                        new_chunk_ids.push(chunk_id);
-                    }
+                        // Remove old chunks for this file (if any), keeping
+                        // their symbols for incremental call-site resolution.
+                        let old_symbols = storage.get_symbols_for_file(file_id)?;
+                        let old_chunk_ids = storage.delete_chunks_for_file(file_id)?;
 
-                    Ok((old_chunk_ids, new_chunk_ids))
-                })?;
+                        let mut new_chunk_ids = Vec::with_capacity(parsed.chunks.len());
+                        for chunk in &parsed.chunks {
+                            let content_hash = xxh3_64(chunk.content.as_bytes()).to_le_bytes();
+                            let chunk_id = storage.insert_chunk(
+                                file_id,
+                                chunk.symbol.as_deref(),
+                                chunk.kind.as_str(),
+                                chunk.start_line,
+                                chunk.end_line,
+                                &content_hash,
+                                &chunk.content,
+                            )?;
+
+                            for call in &chunk.call_sites {
+                                storage.insert_call_site(
+                                    chunk_id,
+                                    &call.callee_name,
+                                    call.line,
+                                    call.column,
+                                    call.is_method,
+                                    call.receiver.as_deref(),
+                                )?;
+                            }
+
+                            new_chunk_ids.push(chunk_id);
+                        }
+
+                        Ok((file_id, old_symbols, old_chunk_ids, new_chunk_ids))
+                    })?;
+
+                indexed_file_ids.push(file_id);
+                touched_symbols.extend(old_symbols);
 
                 // Reflect old-chunk deletions in BM25/HNSW.
                 if !old_chunk_ids.is_empty() {
@@ -295,7 +348,6 @@ pub fn run(all: bool, jobs: Option<usize>) -> Result<()> {
                     }
                 }
 
-                let mut new_texts = Vec::with_capacity(parsed.chunks.len());
                 for (chunk, &chunk_id) in parsed.chunks.iter().zip(&new_chunk_ids) {
                     bm25.add_document(
                         chunk_id,
@@ -304,24 +356,38 @@ pub fn run(all: bool, jobs: Option<usize>) -> Result<()> {
                         chunk.kind.as_str(),
                         &rel,
                     )?;
-                    new_texts.push(chunk.content.as_str());
+                    if let Some(symbol) = &chunk.symbol {
+                        touched_symbols.insert(symbol.clone());
+                    }
                     indexed_chunks += 1;
                 }
 
-                if let Some(pipeline) = embed_pipeline.as_ref() {
-                    for (ids, texts) in new_chunk_ids
-                        .chunks(embed_batch_size)
-                        .zip(new_texts.chunks(embed_batch_size))
-                    {
-                        let embeddings = pipeline.embed_texts(texts)?;
-                        for (chunk_id, vector) in ids.iter().copied().zip(embeddings) {
-                            hnsw.add(chunk_id, vector)?;
-                            indexed_vectors += 1;
+                if let Some(tx) = embed_tx.as_ref() {
+                    for (chunk, &chunk_id) in parsed.chunks.iter().zip(&new_chunk_ids) {
+                        pending_embed.push((chunk_id, chunk.content.clone()));
+                    }
+                    while pending_embed.len() >= embed_batch_size {
+                        let batch: EmbedBatch = pending_embed.drain(..embed_batch_size).collect();
+                        // A send failure means the worker stopped; its error
+                        // surfaces from the result channel below.
+                        if tx.send(batch).is_err() {
+                            break;
+                        }
+                    }
+                    // Drain any vectors that are already computed.
+                    if let Some(rx) = embed_result_rx.as_ref() {
+                        while let Ok(result) = rx.try_recv() {
+                            let vectors =
+                                result.map_err(|err| anyhow::anyhow!("Embedding failed: {err}"))?;
+                            for (chunk_id, vector) in vectors {
+                                hnsw.add(chunk_id, vector)?;
+                                indexed_vectors += 1;
+                            }
                         }
                     }
                 }
 
-                pending_updates.push(parsed.path.clone());
+                pending_updates.push((parsed.path.clone(), parsed.content_hash));
                 file_pb.inc(1);
                 file_pb.set_message(format!(
                     "{indexed_files} files, {indexed_chunks} chunks, {indexed_vectors} vectors (last: {rel})"
@@ -339,6 +405,27 @@ pub fn run(all: bool, jobs: Option<usize>) -> Result<()> {
         }
     }
 
+    // Flush the remaining embedding batch and wait for the worker to finish
+    // before committing the indexes.
+    if let Some(tx) = embed_tx {
+        if !pending_embed.is_empty() {
+            let _ = tx.send(std::mem::take(&mut pending_embed));
+        }
+        drop(tx); // Closes the channel; the worker exits after the last batch.
+        if let Some(rx) = embed_result_rx {
+            for result in rx {
+                let vectors = result.map_err(|err| anyhow::anyhow!("Embedding failed: {err}"))?;
+                for (chunk_id, vector) in vectors {
+                    hnsw.add(chunk_id, vector)?;
+                    indexed_vectors += 1;
+                }
+            }
+        }
+        if let Some(worker) = embed_worker {
+            let _ = worker.join();
+        }
+    }
+
     bm25.end_write()?;
     hnsw.save(&project.hnsw_index_path())?;
 
@@ -347,8 +434,8 @@ pub fn run(all: bool, jobs: Option<usize>) -> Result<()> {
     for path in &pending_removals {
         detector.remove_file(path)?;
     }
-    for path in &pending_updates {
-        detector.update_file_state(path)?;
+    for (path, content_hash) in &pending_updates {
+        detector.update_file_state_with_hash(path, *content_hash)?;
     }
     if let Err(err) = std::fs::remove_file(&dirty_marker) {
         warn!(
@@ -360,7 +447,22 @@ pub fn run(all: bool, jobs: Option<usize>) -> Result<()> {
     file_pb.finish_and_clear();
 
     // Best-effort call-site resolution for call graph tracing.
-    let resolve_ids = storage.get_all_file_ids()?;
+    // Incremental runs only re-resolve the files affected by this run:
+    // the (re)indexed files plus any file whose call sites reference a
+    // symbol that was added, changed or removed.
+    let resolve_ids: Vec<i64> = if all {
+        storage.get_all_file_ids()?
+    } else {
+        let mut ids: std::collections::HashSet<i64> = indexed_file_ids.iter().copied().collect();
+        if !touched_symbols.is_empty() {
+            let names: Vec<String> = touched_symbols.iter().cloned().collect();
+            ids.extend(storage.find_caller_file_ids_by_callee_names(&names)?);
+        }
+        let mut ids: Vec<i64> = ids.into_iter().collect();
+        ids.sort_unstable();
+        ids
+    };
+
     let resolve_pb = ProgressBar::new(resolve_ids.len() as u64);
     resolve_pb.set_style(
         ProgressStyle::with_template("[{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len} {msg}")
@@ -390,11 +492,7 @@ pub fn run(all: bool, jobs: Option<usize>) -> Result<()> {
     println!(
         "Vectors: indexed={} (embeddings {})",
         indexed_vectors,
-        if embed_pipeline.is_some() {
-            "enabled"
-        } else {
-            "disabled"
-        }
+        if embed_enabled { "enabled" } else { "disabled" }
     );
 
     Ok(())
